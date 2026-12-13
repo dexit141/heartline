@@ -460,6 +460,15 @@ static const char* ModeLabel(int mode) {
         default: return "Custom (karma.ini)";
     }
 }
+static const char* ModeShort(int mode) {
+    switch (mode) {
+        case 0: return "Halted";
+        case 1: return "Normal";
+        case 2: return "Psycho";
+        case 3: return "Inverted";
+        default: return "Custom";
+    }
+}
 static int CurrentMode() {
     float n = g_negMult, p = g_posMult;
     if (n == 0.0f && p == 0.0f) return 0;
@@ -505,7 +514,7 @@ static bool g_originalHas[2] = { false, false };
 
 static const char* kIrrLabel[4] = { "none", "1st warning", "2nd warning", "IRREDEEMABLE" };
 
-enum Row { R_MODE, R_STEP, R_RAISE, R_LOWER, R_JUMP, R_GO, R_LOCK, R_IRR, R_COUNT };
+enum Row { R_KARMA, R_STEP, R_JUMP, R_MODE, R_LOCK, R_IRR, R_COUNT };
 static int g_sel = 0;
 static bool g_open = false;
 static bool g_rbHeld = false;
@@ -584,6 +593,8 @@ static void LoadMenuSettings() {
 }
 
 // Run one queued menu action on the script thread.
+//   Karma row:  Left / Right lower / raise by the step.   Step, Mode, Irredeemable: change the value.
+//   Jump row:   Left / Right pick a target, Enter goes there.   Lock row: Enter or Left / Right toggles.
 static void RunAct(const Act& a) {
     if (a.row == R_MODE) {
         int cur = CurrentMode(), idx = -1;
@@ -600,11 +611,11 @@ static void RunAct(const Act& a) {
         WriteIniInt(L"menu", L"step", g_step);
         return;
     }
-    if (a.row == R_JUMP) {
+    if (a.row == R_JUMP && !a.pressed) {
         g_jump = (g_jump + (a.dir < 0 ? kJumpCount - 1 : 1)) % kJumpCount;
         return;
     }
-    if (!a.pressed && a.row != R_IRR) return; // the action rows need Enter / A
+    if (a.row == R_KARMA && a.pressed) return; // Enter does nothing on the karma row
 
     int ci = CharIndex(g_view.key);
     if (!g_view.inGame || ci < 0) { Notify("Karma: load into the game first"); return; }
@@ -615,14 +626,15 @@ static void RunAct(const Act& a) {
     if (!ReadKarma(rec, &cur, &cond)) return;
 
     float target = cur;
-    bool change = false;
     const char* why = "set";
-    if (a.row == R_RAISE) { target = cur + g_step; change = true; why = "+step"; }
-    else if (a.row == R_LOWER) { target = cur - g_step; change = true; why = "-step"; }
-    else if (a.row == R_GO) {
+    if (a.row == R_KARMA) {
+        target = cur + (a.dir < 0 ? -(float)g_step : (float)g_step);
+        why = a.dir < 0 ? "-step" : "+step";
+    } else if (a.row == R_JUMP) { // Enter: go to the picked target
         float v;
         if (!JumpValue(g_jump, ci, &v)) { Notify("Karma: no score at load yet"); return; }
-        target = v; change = true; why = "jump";
+        target = v;
+        why = "jump";
     } else if (a.row == R_LOCK) {
         g_lockOn = !g_lockOn;
         if (g_lockOn) { g_lockVal[ci] = cur; g_lockHas[ci] = true; }
@@ -639,18 +651,15 @@ static void RunAct(const Act& a) {
         return;
     }
 
-    if (change) {
-        if (target < KARMA_MIN) target = KARMA_MIN;
-        if (target > KARMA_MAX) target = KARMA_MAX;
-        if (cond == 3 && std::fabs(target - cur) >= 0.001f)
-            Notify("Irredeemable: karma is frozen. Set it back to none first.");
-        bool moved = RequestKarma(g_view.key, target, why);
-        if (g_lockOn) {
-            g_lockVal[ci] = target;
-            g_lockHas[ci] = true;
-            SaveLock();
-        }
-        (void)moved;
+    if (target < KARMA_MIN) target = KARMA_MIN;
+    if (target > KARMA_MAX) target = KARMA_MAX;
+    if (cond == 3 && std::fabs(target - cur) >= 0.001f)
+        Notify("Irredeemable: karma is frozen. Set it back to none first.");
+    RequestKarma(g_view.key, target, why);
+    if (g_lockOn) {
+        g_lockVal[ci] = target;
+        g_lockHas[ci] = true;
+        SaveLock();
     }
 }
 
@@ -685,77 +694,95 @@ static void OnKey(DWORD key, WORD repeats, BYTE scanCode, BOOL isExtended, BOOL 
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
-static const uint32_t C_BG = 0x0B0F14E0, C_HEAD = 0x1B2330F2, C_SEL = 0x2E6BD6D0, C_TEXT = 0xFFFFFFFF, C_DIM = 0xA9B1BDFF;
+static const uint32_t C_BG = 0x07090CBC, C_TEXT = 0xF2F4F7FF, C_DIM = 0x8A93A0FF, C_OK = 0x3FAE5AFF, C_BAD = 0xFF8A80FF;
 
+// A slim panel: header (character, tier, score), a thin meter, then one line per setting.
 static void DrawMenu() {
-    const float x = 0.03f, w = 0.36f, rowH = 0.034f, ts = 0.021f;
-    float y = 0.18f;
-    const float total = 0.045f + 0.040f + 0.040f + R_COUNT * rowH + 0.065f;
+    const float x = 0.020f, w = 0.245f, pad = 0.012f, rowH = 0.031f, ts = 0.019f;
+    float y = 0.20f;
+    const float total = 0.098f + R_COUNT * rowH + 0.036f;
     drawRect(x, y, w, total, C_BG);
-    drawRect(x, y, w, 0.045f, C_HEAD);
-    drawText("Karma Control", x + 0.012f, y + 0.009f, 0.026f, C_TEXT, 0);
-    y += 0.045f;
 
-    char line[200];
+    char line[160];
     if (!g_active) {
-        drawText("Karma code not found in this game build.", x + 0.012f, y + 0.01f, ts, 0xFF8A80FF, 0);
-        drawText("See karma_control.log.", x + 0.012f, y + 0.04f, ts, C_DIM, 0);
+        drawText("Karma Control", x + pad, y + 0.012f, 0.019f, C_TEXT, 0);
+        drawText("Game code not found in this build.", x + pad, y + 0.040f, 0.016f, C_BAD, 0);
+        drawText("See karma_control.log", x + pad, y + 0.062f, 0.015f, C_DIM, 0);
         return;
     }
+
+    uint32_t accent = C_TEXT;
     if (!g_view.inGame) {
-        drawText("Karma: load into the game", x + 0.012f, y + 0.01f, ts, C_DIM, 0);
-        y += 0.040f + 0.040f;
+        drawText("Karma", x + pad, y + 0.012f, 0.019f, C_TEXT, 0);
+        drawText("load into the game", x + pad, y + 0.040f, 0.016f, C_DIM, 0);
     } else {
         float v = g_view.karma;
-        const char* tier = g_view.cond == 3 ? "IRREDEEMABLE" : kTiers[TierIndex(v)].name;
-        snprintf(line, sizeof(line), "%s: %s (score %d)%s", CharName(g_view.key), tier, (int)std::floor(v + 0.5f),
-                 g_lockOn ? "  LOCKED" : "");
-        drawText(line, x + 0.012f, y + 0.008f, ts, C_TEXT, 0);
-        y += 0.040f;
+        bool frozen = g_view.cond == 3;
+        const Tier& t = kTiers[TierIndex(v)];
+        accent = frozen ? kTiers[0].color : t.color;
+        snprintf(line, sizeof(line), "%s%s", CharName(g_view.key), g_lockOn ? "  locked" : "");
+        drawText(line, x + pad, y + 0.011f, 0.015f, C_DIM, 0);
+        drawText(frozen ? "Irredeemable" : t.name, x + pad, y + 0.030f, 0.021f, accent, 0);
+        snprintf(line, sizeof(line), "%d", (int)std::floor(v + 0.5f));
+        drawText(line, x + w - pad, y + 0.013f, 0.036f, C_TEXT, 2);
 
-        // Meter: tier colours, | tier borders, marker.
-        const float mx = x + 0.012f, mw = w - 0.024f, mh = 0.014f, my = y + 0.006f;
-        float prevTop = KARMA_MIN;
+        // Thin meter: one segment per tier, a marker for you.
+        const float mx = x + pad, mw = w - 2 * pad, mh = 0.004f, my = y + 0.073f;
+        float prev = KARMA_MIN;
         for (int i = 0; i < 4; ++i) {
-            float f0 = (prevTop - KARMA_MIN) / (KARMA_MAX - KARMA_MIN);
+            float f0 = (prev - KARMA_MIN) / (KARMA_MAX - KARMA_MIN);
             float f1 = (kTiers[i].top - KARMA_MIN) / (KARMA_MAX - KARMA_MIN);
-            drawRect(mx + mw * f0, my, mw * (f1 - f0) - 0.0015f, mh, (kTiers[i].color & 0xFFFFFF00u) | 0xB0u);
-            prevTop = kTiers[i].top;
+            drawRect(mx + mw * f0, my, mw * (f1 - f0) - 0.002f, mh, (kTiers[i].color & 0xFFFFFF00u) | 0x90u);
+            prev = kTiers[i].top;
         }
         float f = (v - KARMA_MIN) / (KARMA_MAX - KARMA_MIN);
-        if (f < 0) f = 0;
-        if (f > 1) f = 1;
-        drawRect(mx + mw * f - 0.003f, my - 0.005f, 0.006f, mh + 0.010f, C_TEXT);
-        drawText("Bad", mx, my + mh + 0.002f, 0.015f, C_DIM, 0);
-        drawText("Good", mx + mw, my + mh + 0.002f, 0.015f, C_DIM, 2);
-        y += 0.040f;
+        f = f < 0 ? 0 : (f > 1 ? 1 : f);
+        drawRect(mx + mw * f - 0.0015f, my - 0.006f, 0.003f, mh + 0.012f, C_TEXT);
     }
 
-    // Rows.
+    // Rows: label on the left, value on the right, a thin bar marks the selected row.
     int ci = CharIndex(g_view.key);
     float jv = 0;
     bool jok = JumpValue(g_jump, ci, &jv);
+    float ry0 = y + 0.098f;
     for (int r = 0; r < R_COUNT; ++r) {
-        float ry = y + r * rowH;
-        if (r == g_sel) drawRect(x + 0.004f, ry, w - 0.008f, rowH - 0.003f, C_SEL);
+        float ry = ry0 + r * rowH;
+        bool sel = (r == g_sel);
+        const char* label = "";
+        char val[96];
+        uint32_t vcol = sel ? C_TEXT : C_DIM;
+        val[0] = 0;
         switch (r) {
-            case R_MODE:  snprintf(line, sizeof(line), "Mode: %s", ModeLabel(CurrentMode())); break;
-            case R_STEP:  snprintf(line, sizeof(line), "Step size: %d", g_step); break;
-            case R_RAISE: snprintf(line, sizeof(line), "Raise karma (+%d)", g_step); break;
-            case R_LOWER: snprintf(line, sizeof(line), "Lower karma (-%d)", g_step); break;
-            case R_JUMP:  snprintf(line, sizeof(line), "Jump to: %s", JumpName(g_jump)); break;
-            case R_GO:
-                if (jok) snprintf(line, sizeof(line), "Go to %s (score %d)", JumpName(g_jump), (int)std::floor(jv + 0.5f));
-                else snprintf(line, sizeof(line), "Go to %s", JumpName(g_jump));
+            case R_KARMA: label = "Karma"; snprintf(val, sizeof(val), "-%d   +%d", g_step, g_step); break;
+            case R_STEP:  label = "Step";  snprintf(val, sizeof(val), "%d", g_step); break;
+            case R_JUMP:
+                label = "Jump to";
+                if (jok) snprintf(val, sizeof(val), "%s (%d)", JumpName(g_jump), (int)std::floor(jv + 0.5f));
+                else snprintf(val, sizeof(val), "%s", JumpName(g_jump));
                 break;
-            case R_LOCK:  snprintf(line, sizeof(line), "Lock karma where it is: %s", g_lockOn ? "ON" : "off"); break;
-            default:      snprintf(line, sizeof(line), "Irredeemable: %s", kIrrLabel[g_view.cond < 4 ? g_view.cond : 0]); break;
+            case R_MODE:  label = "Mode"; snprintf(val, sizeof(val), "%s", ModeShort(CurrentMode())); break;
+            case R_LOCK:
+                label = "Lock";
+                snprintf(val, sizeof(val), "%s", g_lockOn ? "on" : "off");
+                if (g_lockOn) vcol = C_OK;
+                break;
+            default:
+                label = "Irredeemable";
+                snprintf(val, sizeof(val), "%s", kIrrLabel[g_view.cond < 4 ? g_view.cond : 0]);
+                if (g_view.cond == 3) vcol = C_BAD;
+                break;
         }
-        drawText(line, x + 0.014f, ry + 0.005f, ts, C_TEXT, 0);
+        if (sel) drawRect(x, ry + 0.004f, 0.003f, rowH - 0.008f, accent);
+        drawText(label, x + pad, ry + 0.006f, ts, sel ? C_TEXT : C_DIM, 0);
+        if (sel) { // arrows on the selected row show it can be changed
+            char sv[110];
+            snprintf(sv, sizeof(sv), "< %s >", val);
+            drawText(sv, x + w - pad, ry + 0.006f, ts, vcol, 2);
+        } else {
+            drawText(val, x + w - pad, ry + 0.006f, ts, vcol, 2);
+        }
     }
-    y += R_COUNT * rowH + 0.006f;
-    drawText("Up/Down select   Enter press   Left/Right change", x + 0.012f, y, 0.016f, C_DIM, 0);
-    drawText("D-pad / A / B on a pad   Backspace or the menu key closes", x + 0.012f, y + 0.026f, 0.016f, C_DIM, 0);
+    drawText("Up/Down   Left/Right   Enter", x + pad, ry0 + R_COUNT * rowH + 0.008f, 0.013f, C_DIM, 0);
 }
 
 // ---------------------------------------------------------------------------

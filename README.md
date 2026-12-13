@@ -69,6 +69,10 @@ The open key can be changed in `karma.ini` (`toggle_key`, a decimal virtual-key 
 - `[menu]` stores the open key, step size and lock switch.
 - `[debug]` with `debug=1` writes the game's full karma event table to the log each time a save loads.
 
+## Showcase (1.0.1)
+
+<img width="1919" height="1079" alt="showcase" src="https://github.com/user-attachments/assets/f6733b67-9b6c-4e57-a234-89cabd074497" />
+
 ## Troubleshooting
 
 All messages go to `karma_control.log` (next to `ViceHook.dll`). `ViceHook.log` shows whether the plugin loaded.
